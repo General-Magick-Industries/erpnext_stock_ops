@@ -2,15 +2,17 @@
 // Request to Pay — form pengajuan baru / ubah draft. Online-only.
 // Urutan simpan: (1) simpan data → dapat nomor & id baris invoice, (2) unggah file baru ke
 // dokumen itu, (3) simpan URL file (+ ajukan bila diminta). Server menghitung ulang semua total.
-import { ref, reactive, computed, onMounted } from 'vue'
+import { ref, reactive, computed, onMounted, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { useApp } from '../stores/app'
 import { useI18n } from '../lib/i18n'
 import { getRtpSetup, getRtp, saveRtp, uploadFile } from '../lib/service'
-import { fmtMoney, invoiceCalc, MAX_FILE_MB } from '../lib/rtp'
+import { fmtMoney, invoiceCalc, MAX_FILE_MB, setTaxType, taxComplete } from '../lib/rtp'
 import { fileToResizedBlob, todayStr } from '../lib/util'
 import AppBar from '../components/AppBar.vue'
 import SearchSelect from '../components/SearchSelect.vue'
+import Sheet from '../components/Sheet.vue'
+import RtpTaxFields from '../components/RtpTaxFields.vue'
 
 const app = useApp()
 const route = useRoute()
@@ -18,12 +20,11 @@ const router = useRouter()
 const { t, locale } = useI18n()
 
 const editName = computed(() => route.params.name || '')
-// Jenis pajak dipotong → akun utang pajak saat Finance membuat Purchase Invoice. Tarif awal hanya saran.
-const TAX_TYPES = ['PPh 23', 'PPh 21', 'PPh 4(2)']
-const DEFAULT_RATE = { 'PPh 23': 2, 'PPh 21': 2.5, 'PPh 4(2)': 10 }
-function setTaxType(inv, v) {
-  inv.tax_type = v || ''
-  if (v && !(Number(inv.tax_rate) > 0)) inv.tax_rate = DEFAULT_RATE[v]
+// Tujuan "Wajib Pajak" (mis. Pembayaran Jasa): PPh / WHT selalu aktif, awalnya PPh 23 · 2%.
+function forceTax(inv) {
+  inv.tax_withheld = 1
+  if (!inv.tax_type) setTaxType(inv, 'PPh 23')
+  if (!inv.tax_borne_by) inv.tax_borne_by = 'Vendor'
 }
 const setup = ref(null)
 const loading = ref(true)
@@ -44,13 +45,49 @@ const doc = reactive({
 
 const blankInvoice = () => ({
   name: '', supplier: '', vendor_name: '', invoice_no: '', invoice_file: '', amount: null,
-  tax_withheld: 0, tax_type: '', tax_id: '', tax_rate: null, notes: '', _file: null, _fileName: ''
+  tax_withheld: 0, tax_borne_by: 'Vendor', service_type: '', tax_type: '', tax_id: '', tax_id_file: '', tax_rate: null, notes: '',
+  _file: null, _fileName: '', _taxFile: null, _taxFileName: '', _scan: '', _scanBusy: false, _scanOther: []
 })
+const newInvoice = () => {
+  const inv = blankInvoice()
+  if (purposeRequiresTax.value) forceTax(inv)
+  return inv
+}
 
 const companies = computed(() => (setup.value?.companies || []).map((c) => c.name))
 const currency = computed(() => (setup.value?.companies || []).find((c) => c.name === doc.company)?.default_currency || 'IDR')
 const purposes = computed(() => setup.value?.purposes || [])
 const purposeIsOther = computed(() => !!purposes.value.find((p) => p.name === doc.payment_purpose)?.is_other)
+const purposeRequiresTax = computed(() => !!purposes.value.find((p) => p.name === doc.payment_purpose)?.requires_tax)
+// Dialog "Data Pajak" per invoice (indeks baris, atau null). Terbuka otomatis saat pengaju memilih tujuan
+// Wajib Pajak — bisa dimatikan di Stock Ops Settings ("Dialog Data Pajak Otomatis").
+const taxSheet = ref(null)
+const autoTaxDialog = computed(() => setup.value?.tax_dialog !== 0)
+function openTax(i) {
+  taxSheet.value = i
+}
+watch(purposeRequiresTax, (req) => {
+  if (!req) return
+  doc.invoices.forEach(forceTax)
+  // Saat memuat draft lama (loading) jangan buka dialog; hanya ketika pengaju memilih tujuan.
+  if (!loading.value && autoTaxDialog.value && doc.invoices.length) {
+    const i = doc.invoices.findIndex((inv) => !taxComplete(inv, true))
+    openTax(i >= 0 ? i : 0)
+  }
+})
+function toggleTax(inv, i, on) {
+  inv.tax_withheld = on ? 1 : 0
+  if (on) {
+    if (!inv.tax_borne_by) inv.tax_borne_by = 'Vendor'
+    openTax(i)
+  }
+}
+function addInvoice() {
+  doc.invoices.push(newInvoice())
+  if (purposeRequiresTax.value && autoTaxDialog.value) openTax(doc.invoices.length - 1)
+}
+const borneLabel = (inv) => (inv.tax_borne_by === 'Perusahaan' ? coAbbr.value : t('rtp.borneVendor'))
+const coAbbr = computed(() => (setup.value?.companies || []).find((c) => c.name === doc.company)?.abbr || doc.company)
 const buOptions = computed(() => (setup.value?.business_units || []).map((b) => b.name))
 const suppliers = computed(() => setup.value?.suppliers || [])
 const supplierLabel = (s) => (s.supplier_name && s.supplier_name !== s.name ? `${s.supplier_name} (${s.name})` : s.name)
@@ -60,9 +97,9 @@ const totals = computed(() =>
   doc.invoices.reduce(
     (a, inv) => {
       const c = invoiceCalc(inv)
-      return { amount: a.amount + c.amount, tax: a.tax + c.tax, net: a.net + c.net }
+      return { amount: a.amount + c.amount, tax: a.tax + c.tax, borne: a.borne + c.borne, net: a.net + c.net }
     },
-    { amount: 0, tax: 0, net: 0 }
+    { amount: 0, tax: 0, borne: 0, net: 0 }
   )
 )
 
@@ -94,7 +131,10 @@ onMounted(async () => {
         name: d.name, company: d.company, employee: d.employee || '', department: d.department || '',
         position: d.position || '', business_unit: d.business_unit || '', payment_purpose: d.payment_purpose || '',
         purpose_detail: d.purpose_detail || '', urgency: d.urgency || 'Normal', payment_date: d.payment_date || todayStr(),
-        invoices: (d.invoices || []).map((i) => ({ ...blankInvoice(), ...i, tax_withheld: i.tax_withheld ? 1 : 0 }))
+        invoices: (d.invoices || []).map((i) => ({
+          ...blankInvoice(), ...i, tax_withheld: i.tax_withheld ? 1 : 0, tax_borne_by: i.tax_borne_by || 'Vendor',
+          service_type: i.service_type || '', tax_id_file: i.tax_id_file || ''
+        }))
       })
       await loadSetup(d.company)
     } else {
@@ -103,7 +143,7 @@ onMounted(async () => {
       Object.assign(doc, {
         department: d.department || '', position: d.position || '', business_unit: d.business_unit || '', employee: d.employee || ''
       })
-      doc.invoices = [blankInvoice()]
+      doc.invoices = [newInvoice()]
     }
   } catch (e) {
     app.notify(e && e.message ? e.message : String(e), 'error')
@@ -159,8 +199,15 @@ function validate(submit) {
     const n = i + 1
     if (!String(inv.vendor_name || '').trim()) return t('rtp.vVendor', { n })
     if (!(Number(inv.amount) > 0)) return t('rtp.vAmount', { n })
-    if (inv.tax_withheld && (!inv.tax_type || !String(inv.tax_id || '').trim() || !(Number(inv.tax_rate) > 0 && Number(inv.tax_rate) < 100)))
+    if (purposeRequiresTax.value && !inv.tax_withheld) return t('rtp.vTaxRequired', { n })
+    if (purposeRequiresTax.value && !String(inv.service_type || '').trim()) {
+      openTax(i)
+      return t('rtp.vService', { n })
+    }
+    if (!taxComplete(inv, false)) {
+      openTax(i)
       return t('rtp.vTax', { n })
+    }
     if (submit && !inv.invoice_file && !inv._file) return t('rtp.vFile', { n })
   }
   return ''
@@ -174,6 +221,8 @@ const payload = () => ({
   invoices: doc.invoices.map((i) => ({
     name: i.name || undefined, supplier: i.supplier || null, vendor_name: i.vendor_name, invoice_no: i.invoice_no,
     invoice_file: i.invoice_file || null, amount: Number(i.amount) || 0, tax_withheld: i.tax_withheld ? 1 : 0,
+    tax_borne_by: i.tax_withheld ? i.tax_borne_by || 'Vendor' : 'Vendor', service_type: i.tax_withheld ? i.service_type || '' : '',
+    tax_id_file: i.tax_withheld ? i.tax_id_file || null : null,
     tax_type: i.tax_withheld ? i.tax_type || null : null, tax_id: i.tax_withheld ? i.tax_id : '', tax_rate: i.tax_withheld ? Number(i.tax_rate) || 0 : 0, notes: i.notes
   }))
 })
@@ -184,16 +233,21 @@ async function save(submit) {
   if (!app.online) return app.notify(t('rtp.onlineOnly'), 'error')
   busy.value = submit ? 'submit' : 'draft'
   try {
-    const pending = doc.invoices.filter((i) => i._file)
+    // Lampiran yang menunggu diunggah: file invoice & foto NPWP/KTP (hanya bila pajak aktif).
+    const pending = []
+    for (const inv of doc.invoices) {
+      if (inv._file) pending.push({ inv, blob: '_file', fname: '_fileName', field: 'invoice_file' })
+      if (inv._taxFile && inv.tax_withheld) pending.push({ inv, blob: '_taxFile', fname: '_taxFileName', field: 'tax_id_file' })
+    }
     let r = await saveRtp(payload(), pending.length ? 0 : submit ? 1 : 0)
     doc.name = r.name
     r.invoices.forEach((rowName, idx) => doc.invoices[idx] && (doc.invoices[idx].name = rowName))
     if (pending.length) {
-      for (const [k, inv] of pending.entries()) {
+      for (const [k, p] of pending.entries()) {
         app.notify(t('rtp.uploading', { n: k + 1, total: pending.length }))
-        const up = await uploadFile(inv._file, { doctype: 'Request to Pay', docname: doc.name, filename: inv._fileName })
-        inv.invoice_file = up.file_url
-        inv._file = null
+        const up = await uploadFile(p.inv[p.blob], { doctype: 'Request to Pay', docname: doc.name, filename: p.inv[p.fname] })
+        p.inv[p.field] = up.file_url
+        p.inv[p.blob] = null
       }
       r = await saveRtp(payload(), submit ? 1 : 0)
     }
@@ -238,6 +292,7 @@ async function save(submit) {
           <label>{{ t('rtp.purpose') }}</label>
           <SearchSelect v-model="doc.payment_purpose" :options="purposes.map((p) => p.name)" :placeholder="t('rtp.purpose')" />
         </div>
+        <div v-if="purposeRequiresTax" class="tax-req tiny"><Icon name="receipt" /> {{ t('rtp.taxRequiredHint') }}</div>
         <div v-if="purposeIsOther" class="field">
           <label>{{ t('rtp.purposeDetail') }}</label>
           <textarea v-model="doc.purpose_detail" rows="2"></textarea>
@@ -293,37 +348,32 @@ async function save(submit) {
         </div>
         <label class="row between" style="margin-bottom: 12px; gap: 10px">
           <span class="small" style="font-weight: 600">{{ t('rtp.taxWithheld') }}</span>
-          <span class="switch"><input type="checkbox" :checked="!!inv.tax_withheld" @change="inv.tax_withheld = $event.target.checked ? 1 : 0" /><span class="slider"></span></span>
+          <span class="switch"><input type="checkbox" :checked="!!inv.tax_withheld" :disabled="purposeRequiresTax" @change="toggleTax(inv, i, $event.target.checked)" /><span class="slider"></span></span>
         </label>
-        <template v-if="inv.tax_withheld">
-          <div class="field">
-            <label>{{ t('rtp.taxType') }}</label>
-            <SearchSelect :model-value="inv.tax_type" :options="TAX_TYPES" :placeholder="t('rtp.taxType')" @update:model-value="(v) => setTaxType(inv, v)" />
-            <div class="tiny muted" style="margin-top: 4px">{{ t('rtp.taxTypeHint') }}</div>
-          </div>
-          <div class="field">
-            <label>{{ t('rtp.taxId') }}</label>
-            <input v-model="inv.tax_id" />
-          </div>
-          <div class="field">
-            <label>{{ t('rtp.taxRate') }}</label>
-            <input v-model.number="inv.tax_rate" type="number" inputmode="decimal" min="0" max="100" step="any" placeholder="2.5" />
-          </div>
-        </template>
+        <button v-if="inv.tax_withheld" type="button" class="tax-sum" :class="{ warn: !taxComplete(inv, purposeRequiresTax) }" @click="openTax(i)">
+          <span class="grow">
+            <b>{{ inv.service_type || t('rtp.serviceType') + ' —' }}</b>
+            <span class="tiny">{{ inv.tax_type || '—' }} · {{ inv.tax_rate || 0 }}% · {{ t('rtp.taxBorne') }}: {{ borneLabel(inv) }}</span>
+            <span class="tiny">{{ inv.tax_id || t('rtp.taxIdMissing') }}<template v-if="inv._taxFile || inv.tax_id_file"> · <Icon name="receipt" /></template></span>
+          </span>
+          <span class="btn sm">{{ taxComplete(inv, purposeRequiresTax) ? t('rtp.taxEdit') : t('rtp.taxFill') }}</span>
+        </button>
         <div class="field">
           <label>{{ t('rtp.notes') }} <span class="muted">({{ t('common.optional') }})</span></label>
           <textarea v-model="inv.notes" rows="2"></textarea>
         </div>
         <div class="calc">
-          <span v-if="inv.tax_withheld">{{ t('rtp.taxAmount') }}: <b>{{ money(invoiceCalc(inv).tax) }}</b></span>
+          <span v-if="inv.tax_withheld && invoiceCalc(inv).borne">{{ t('rtp.pphBorne', { co: coAbbr }) }}: <b>{{ money(invoiceCalc(inv).borne) }}</b></span>
+          <span v-else-if="inv.tax_withheld">{{ t('rtp.taxAmount') }}: <b>{{ money(invoiceCalc(inv).tax) }}</b></span>
           <span>{{ t('rtp.net') }}: <b>{{ money(invoiceCalc(inv).net) }}</b></span>
         </div>
       </div>
-      <button type="button" class="btn block mt12" @click="doc.invoices.push(blankInvoice())"><Icon name="plus" /> {{ t('rtp.addInvoice') }}</button>
+      <button type="button" class="btn block mt12" @click="addInvoice"><Icon name="plus" /> {{ t('rtp.addInvoice') }}</button>
 
       <div class="card mt12 totals">
         <div class="row between"><span>{{ t('rtp.totalInvoice') }}</span><b>{{ money(totals.amount) }}</b></div>
         <div class="row between"><span>{{ t('rtp.totalTax') }}</span><b>− {{ money(totals.tax) }}</b></div>
+        <div v-if="totals.borne" class="row between muted"><span>{{ t('rtp.pphBorne', { co: coAbbr }) }}</span><b>{{ money(totals.borne) }}</b></div>
         <div class="row between grand"><span>{{ t('rtp.totalPayment') }}</span><b>{{ money(totals.net) }}</b></div>
       </div>
 
@@ -337,6 +387,14 @@ async function save(submit) {
       </div>
     </template>
   </div>
+  <Sheet v-if="taxSheet !== null && doc.invoices[taxSheet]" :title="t('rtp.taxSheetTitle', { n: taxSheet + 1 })" @close="taxSheet = null">
+    <div v-if="purposeRequiresTax" class="tax-req tiny"><Icon name="receipt" /> {{ t('rtp.taxRequiredHint') }}</div>
+    <div class="tiny muted" style="margin-bottom: 10px">
+      {{ doc.invoices[taxSheet].vendor_name || t('rtp.invoiceN', { n: taxSheet + 1 }) }}<template v-if="doc.invoices[taxSheet].amount"> · {{ money(doc.invoices[taxSheet].amount) }}</template>
+    </div>
+    <RtpTaxFields :inv="doc.invoices[taxSheet]" :co-abbr="coAbbr" :money="money" :requires-tax="purposeRequiresTax" />
+    <button type="button" class="btn brand block" style="margin-bottom: 8px" @click="taxSheet = null">{{ t('rtp.taxDone') }}</button>
+  </Sheet>
 </template>
 
 <style scoped>
@@ -344,6 +402,16 @@ async function save(submit) {
   display: inline-flex; align-items: center; gap: 6px; max-width: 100%; padding: 6px 10px; border-radius: 10px;
   background: var(--brand-soft); font-size: 12px; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
 }
+.tax-req {
+  display: flex; gap: 6px; align-items: flex-start; margin: -4px 0 12px; padding: 8px 10px; border-radius: 10px;
+  background: var(--brand-soft); font-weight: 600;
+}
+.tax-sum {
+  display: flex; align-items: center; gap: 10px; width: 100%; margin: -4px 0 12px; padding: 10px 12px; text-align: left;
+  border: 1px solid var(--line); border-radius: 12px; background: var(--brand-soft); color: inherit; font: inherit; cursor: pointer;
+}
+.tax-sum .grow { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+.tax-sum.warn { border-color: var(--warn); }
 .calc { display: flex; justify-content: flex-end; gap: 14px; flex-wrap: wrap; font-size: 13px; }
 .totals .row { padding: 4px 0; font-size: 14px; }
 .totals .grand { border-top: 1px solid var(--line); margin-top: 4px; padding-top: 8px; font-size: 16px; }
